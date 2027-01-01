@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Save Selection as .blend",
     "author": "Blender Bob",
-    "version": (1, 0, 6),
+    "version": (1, 0, 7),
     "blender": (4, 2, 0),
     "location": "File > Export > Save Selection",
     "description": "Saves only the selected objects to a new .blend file.",
@@ -26,6 +26,8 @@ class EXPORT_OT_save_selection(bpy.types.Operator):
 
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    # Makes the file browser warn before overwriting an existing file.
+    check_existing: bpy.props.BoolProperty(default=True, options={'HIDDEN'})
     place_origin: bpy.props.BoolProperty(
         name="Place at Origin",
         description="Move exported objects to world origin (0,0,0)",
@@ -49,7 +51,17 @@ class EXPORT_OT_save_selection(bpy.types.Operator):
 
 
     def execute(self, context):
-        save_selected_mesh(self.filepath, place_origin=self.place_origin, zero_rot=self.zero_rot, unit_scale=self.unit_scale)
+        try:
+            path = save_selected_mesh(
+                self.filepath,
+                place_origin=self.place_origin,
+                zero_rot=self.zero_rot,
+                unit_scale=self.unit_scale,
+            )
+        except (ValueError, RuntimeError, OSError) as e:
+            self.report({'ERROR'}, f"Save Selection failed: {e}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Exported selection to {path}")
         return {'FINISHED'}
 
     def invoke(self, context, event):

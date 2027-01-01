@@ -1,6 +1,12 @@
 import bpy
 import os
 
+# Object types affected by the transform options (cameras and lights are not).
+TRANSFORM_TYPES = {
+    'MESH', 'CURVE', 'CURVES', 'SURFACE', 'META', 'FONT', 'POINTCLOUD', 'VOLUME',
+    'GPENCIL', 'GREASEPENCIL', 'ARMATURE', 'LATTICE', 'EMPTY',
+}
+
 def get_selected_collections(context):
     """
     Uses a temporary override to obtain selected collections from the Outliner.
@@ -70,133 +76,121 @@ def create_temp_scene(name="TempExportScene"):
 
     return temp_scene
 
+def apply_transforms(obj, place_origin, zero_rot, unit_scale):
+    """Reset the requested transform channels of 'obj'."""
+    if place_origin:
+        obj.location = (0.0, 0.0, 0.0)
+    if zero_rot:
+        obj.rotation_euler = (0.0, 0.0, 0.0)
+        obj.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        obj.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+    if unit_scale:
+        obj.scale = (1.0, 1.0, 1.0)
 
 def save_selected_mesh(filepath, place_origin=False, zero_rot=False, unit_scale=False):
+    """
+    Write the selected objects, and the selected collections that contain them,
+    to a new .blend file. The working file is restored even if the export fails.
+
+    Returns the path written. Raises ValueError if there is nothing to export or
+    the path is the file currently open, RuntimeError/OSError if writing fails.
+    """
+    context = bpy.context
+
     # Automatically add .blend extension if it's missing.
+    filepath = bpy.path.abspath(filepath)
     if not filepath.lower().endswith('.blend'):
         filepath += '.blend'
-    
-    # 1. Gather selected objects and collections.
-    sel_objs = list(bpy.context.selected_objects)
-    sel_colls = get_selected_collections(bpy.context)
-    # Filter: keep only collections that contain at least one selected object.
-    valid_colls = [coll for coll in sel_colls if any(coll.objects.get(obj.name) is not None for obj in sel_objs)]
-    
-    if not sel_objs and not valid_colls:
-        print("No valid objects or collections selected!")
-        return {'CANCELLED'}
-    
-    # 2. Record original names for valid collections.
-    orig_names = {coll: coll.name for coll in valid_colls}
-    
-    # 3. Create a temporary scene.
+
+    # Never replace the open file with just the selection.
+    if bpy.data.filepath and (
+        os.path.normcase(os.path.abspath(filepath))
+        == os.path.normcase(os.path.abspath(bpy.data.filepath))
+    ):
+        raise ValueError("Cannot overwrite the file that is currently open")
+
+    sel_objs = list(context.selected_objects)
+    if not sel_objs:
+        raise ValueError("No objects selected")
+    sel_set = set(sel_objs)
+
+    # Keep only collections that directly contain a selected object. The scene's
+    # root collection is skipped: it can't be renamed or duplicated.
+    valid_colls = [
+        coll for coll in get_selected_collections(context)
+        if not coll.is_embedded_data and any(obj in sel_set for obj in coll.objects)
+    ]
+
+    orig_names = {}
+    orig_transforms = []
+    dup_colls = {}
     temp_scene = create_temp_scene()
-    temp_root = temp_scene.collection  # Root collection of the temporary scene.
-    
-    # 4. In the original file, rename each valid collection by appending "_temp".
-    for coll in valid_colls:
-        coll.name = coll.name + "_temp"
-    
-    # 5. In the temporary scene, duplicate each valid collection.
-    # First pass: create duplicate for each valid collection and link to temp_root.
-    dup_coll_mapping = {}
-    for coll in valid_colls:
-        desired_name = orig_names[coll]
-        dup_coll = bpy.data.collections.new("")
-        dup_coll.name = desired_name  # Force its name to the original name.
-        dup_coll_mapping[coll] = dup_coll
-        temp_root.children.link(dup_coll)
-        # Link selected objects from the original collection.
-        for obj in coll.objects:
-            if obj in sel_objs:
-                try:
-                    dup_coll.objects.link(obj)
-                except RuntimeError:
-                    pass
-                        
-    # 6. Re-establish hierarchy in the temporary scene.
-    # Use the working file's root as the starting point.
-    original_root = bpy.context.scene.collection
-    for coll in valid_colls:
-        # Find parent in the working file hierarchy.
-        parent = find_parent_collection(coll, original_root)
-        if parent and parent in valid_colls:
-            # If the parent is valid, reassign duplicate's parent.
-            child_dup = dup_coll_mapping[coll]
-            parent_dup = dup_coll_mapping[parent]
-            # Unlink child from temp_root if necessary.
-            try:
-                temp_root.children.unlink(child_dup)
-            except Exception:
-                pass
-            parent_dup.children.link(child_dup)
-    # 7. For any selected object not already in a duplicate, link it directly to temp_root.
-    for obj in sel_objs:
-        in_dup = any(dup.objects.get(obj.name) is not None for dup in dup_coll_mapping.values())
-        if not in_dup:
-            try:
-                temp_root.objects.link(obj)
-            except RuntimeError:
-                pass
-                    
-    # 8. Build the set of datablocks to export.
-    # temp_scene.collection is the scene's embedded master collection, not a standalone
-    # datablock, so it isn't listed here; writing temp_scene carries it along anyway.
-    # Selected objects are listed explicitly rather than left to scene traversal.
-    datablocks = {temp_scene} | set(dup_coll_mapping.values()) | set(sel_objs)
-
-    # Store original transforms so we can restore them after export
-    original_transforms = {}
     try:
-        # === Apply transform options if requested ===
+        temp_root = temp_scene.collection
+
+        # Duplicate each collection under its original name. Names are unique, so
+        # the original is renamed first (linked ones have their own namespace).
+        for coll in valid_colls:
+            name = coll.name
+            if coll.library is None:
+                orig_names[coll] = name
+                coll.name = name + "_temp"
+            dup = bpy.data.collections.new(name)
+            dup_colls[coll] = dup
+            for obj in coll.objects:
+                if obj in sel_set:
+                    dup.objects.link(obj)
+
+        # Rebuild the hierarchy: nest under the parent if it is exported too.
+        for coll, dup in dup_colls.items():
+            parent = find_parent_collection(coll, context.scene.collection)
+            parent_dup = dup_colls.get(parent)
+            (parent_dup or temp_root).children.link(dup)
+
+        # Objects that aren't in an exported collection go at the root.
+        in_dup = {obj for dup in dup_colls.values() for obj in dup.objects}
+        for obj in sel_objs:
+            if obj not in in_dup:
+                temp_root.objects.link(obj)
+
+        # Blender 5.2 crashes when writing a scene whose view layers were never
+        # synced with its collections. Setting the active object syncs them.
+        # Don't use view_layer.update() here: it evaluates the objects and
+        # invalidates simulation caches.
+        active = context.view_layer.objects.active
+        if active not in sel_set:
+            active = sel_objs[0]
+        for view_layer in temp_scene.view_layers:
+            view_layer.objects.active = active
+
         if place_origin or zero_rot or unit_scale:
-            for obj in temp_scene.objects:
-                if obj.type in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT', 'GPENCIL', 'ARMATURE', 'LATTICE', 'EMPTY'}:
-                    # Store original values
-                    original_transforms[obj] = {
-                        'location': obj.location.copy(),
-                        'rotation_euler': obj.rotation_euler.copy() if hasattr(obj, 'rotation_euler') else None,
-                        'rotation_quaternion': obj.rotation_quaternion.copy() if hasattr(obj, 'rotation_quaternion') else None,
-                        'scale': obj.scale.copy()
-                    }
-                    # Apply requested transforms
-                    if place_origin:
-                        obj.location = (0.0, 0.0, 0.0)
-                    if zero_rot:
-                        if hasattr(obj, 'rotation_euler'):
-                            obj.rotation_euler = (0.0, 0.0, 0.0)
-                        if hasattr(obj, 'rotation_quaternion'):
-                            obj.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-                    if unit_scale:
-                        obj.scale = (1.0, 1.0, 1.0)
+            for obj in sel_objs:
+                if obj.type not in TRANSFORM_TYPES:
+                    continue
+                orig_transforms.append((
+                    obj,
+                    obj.location.copy(),
+                    obj.rotation_euler.copy(),
+                    obj.rotation_quaternion.copy(),
+                    tuple(obj.rotation_axis_angle),
+                    obj.scale.copy(),
+                ))
+                apply_transforms(obj, place_origin, zero_rot, unit_scale)
 
-        bpy.data.libraries.write(filepath, datablocks=datablocks, path_remap='RELATIVE')
+        bpy.data.libraries.write(
+            filepath, {temp_scene, *dup_colls.values()}, path_remap='RELATIVE')
     finally:
-        # Always undo our edits to the working file, even if the export failed, so a
-        # failed export can't leave behind "_temp" collection names or a stray scene.
-
-        # Restore original transforms
-        for obj, transforms in original_transforms.items():
-            obj.location = transforms['location']
-            if transforms['rotation_euler'] is not None:
-                obj.rotation_euler = transforms['rotation_euler']
-            if transforms['rotation_quaternion'] is not None:
-                obj.rotation_quaternion = transforms['rotation_quaternion']
-            obj.scale = transforms['scale']
-
-        # 9. Cleanup: Remove the temporary scene.
+        for obj, loc, euler, quat, axis_angle, scale in orig_transforms:
+            obj.location = loc
+            obj.rotation_euler = euler
+            obj.rotation_quaternion = quat
+            obj.rotation_axis_angle = axis_angle
+            obj.scale = scale
         bpy.data.scenes.remove(temp_scene)
+        for dup in dup_colls.values():
+            bpy.data.collections.remove(dup)
+        # Only possible once the duplicates have released the names.
+        for coll, name in orig_names.items():
+            coll.name = name
 
-        # Optionally, remove any duplicate collections that linger (should be removed with the scene).
-        for dup in dup_coll_mapping.values():
-            try:
-                bpy.data.collections.remove(dup)
-            except Exception as e:
-                print(f"Couldn't remove duplicate collection {dup.name}: {e}")
-
-        # 10. Restore original collection names in the working file.
-        for coll, orig_name in orig_names.items():
-            coll.name = orig_name
-
-    print(f"Exported selection to {filepath}")
-    return {'FINISHED'}
+    return filepath
